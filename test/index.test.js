@@ -2,22 +2,9 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { REPORTER, report } from "../src/agents/reporter.js";
 import { tempDir } from "./helpers.js";
 
 const ENTRY = fileURLToPath(new URL("../src/index.js", import.meta.url));
-
-describe("agent stubs", () => {
-  const agents = [
-    [REPORTER, report]
-  ];
-  for (const [agent, run] of agents) {
-    it(`${agent.name} describes its role and is not implemented yet`, async () => {
-      assert.ok(agent.role.length > 0);
-      await assert.rejects(run(), new RegExp(`${agent.name} is not implemented yet`));
-    });
-  }
-});
 
 describe("entry point", () => {
   it("exits 1 with the config problems and without the token when the config is invalid", () => {

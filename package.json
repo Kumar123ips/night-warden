@@ -12,6 +12,7 @@
   "scripts": {
     "start": "node src/index.js",
     "night": "node src/index.js",
+    "report": "node src/agents/reporter.js",
     "test": "node --test \"test/**/*.test.js\"",
     "coverage": "c8 --reporter=lcov --reporter=text --report-dir=coverage --include=src/** node --test \"test/**/*.test.js\""
   },
