@@ -4,7 +4,6 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { FIXER, fix } from "../src/agents/fixer.js";
 import { GATEKEEPER, guard } from "../src/agents/gatekeeper.js";
 import { REPORTER, report } from "../src/agents/reporter.js";
 import { nightShift } from "../src/index.js";
@@ -17,7 +16,6 @@ const CONFIG = { targetGithubRepo: "team-graveyard/express", targetBaseBranch: "
 
 describe("agent stubs", () => {
   const agents = [
-    [FIXER, fix],
     [GATEKEEPER, guard],
     [REPORTER, report]
   ];

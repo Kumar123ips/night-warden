@@ -16,7 +16,7 @@ export const FINAL_STATUSES = Object.freeze(["merged", "rejected", "skipped"]);
 export const IN_FLIGHT_STATUSES = Object.freeze(["fixing", "testing"]);
 
 const ISSUE_FIELDS = Object.freeze(["key", "rule", "severity", "message", "file", "line"]);
-const UPDATABLE_FIELDS = Object.freeze(["status", "step", "attempts", "branch", "prNumber", "reason"]);
+const UPDATABLE_FIELDS = Object.freeze(["status", "step", "attempts", "branch", "prNumber", "reason", "sessionId", "summary"]);
 
 const clone = (value) => (value === undefined ? undefined : structuredClone(value));
 
