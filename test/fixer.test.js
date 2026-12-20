@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { FIXER, RATE_LIMIT_WAIT_MS, branchName, buildInstructions, fix, parseResult, runCommand } from "../src/agents/fixer.js";
+import { FIXER, RATE_LIMIT_WAIT_MS, branchName, buildInstructions, findSuppressions, fix, parseResult, runCommand } from "../src/agents/fixer.js";
 import { createLogger } from "../src/lib/log.js";
 import { StateStore } from "../src/lib/state.js";
 import { steppingClock, tempDir } from "./helpers.js";
@@ -72,6 +72,18 @@ describe("fixer helpers", () => {
     for (const part of [ISSUE.rule, ISSUE.message, ISSUE.file, "42", "as little as possible", "public behaviour", "Do not edit tests", "Do not commit", "npm test"]) {
       assert.ok(text.includes(part), part);
     }
+  });
+
+  it("forbids suppression comments in the instructions", () => {
+    const text = buildInstructions(ISSUE);
+    for (const part of ["NOSONAR", "eslint-disable", "noinspection", "@ts-ignore", "@ts-expect-error", "change nothing"]) assert.ok(text.includes(part), part);
+  });
+
+  it("finds suppression comments only on added lines", () => {
+    const diff = ["--- a/x.js", "+++ b/x.js", "@@", "-const a = 1; // NOSONAR", "+const b = 1; // NOSONAR", "+// eslint-disable-next-line", "+/* @TS-IGNORE */", "+// @ts-ignore", " context noinspection", "+fine();"].join("\n");
+    assert.deepEqual(findSuppressions(diff), ["const b = 1; // NOSONAR", "// eslint-disable-next-line", "/* @TS-IGNORE */", "// @ts-ignore"]);
+    assert.deepEqual(findSuppressions("+++ b/NOSONAR.js\n+ok"), []);
+    assert.deepEqual(findSuppressions(undefined), []);
   });
 
   it("parses the result JSON, also when it is the last line of other output", () => {
@@ -146,6 +158,28 @@ describe("fix", () => {
     assert.equal(repo.repo.branch, "master");
     assert.equal(repo.repo.branches.has("night-warden/AZx1-abcdefg"), false);
     assert.deepEqual(repo.gitCalls().slice(-4), ["reset --hard", "clean -fd", "checkout master", "branch -D night-warden/AZx1-abcdefg"]);
+  });
+
+  it("suppression comment: discards the change, skips the issue and never tests", async () => {
+    const { store, logger, config, readLog } = setup();
+    const repo = fakeRepo();
+    const run = async (command, args, options) => {
+      if (command === "git" && args[0] === "diff") return ok("+++ b/lib/router.js\n+const layer = 1; // NOSONAR\n");
+      return repo.run(command, args, options);
+    };
+    const tirion = fakeTirion(repo.repo, [success]);
+    const result = await fix({ config, store, logger, run, runTirion: tirion.runTirion });
+
+    assert.equal(result.outcome, "skipped");
+    const issue = store.get(ISSUE.key);
+    assert.equal(issue.status, "skipped");
+    assert.equal(issue.reason, "suppression comment instead of a fix");
+    assert.equal(issue.branch, null);
+    assert.equal(repo.repo.dirty, false);
+    assert.equal(repo.repo.branch, "master");
+    assert.equal(repo.repo.branches.has("night-warden/AZx1-abcdefg"), false);
+    assert.equal(repo.calls.some((call) => call.command === "npm"), false);
+    assert.match(readLog(), /WARN {2}\[fixer\] suppression comment/);
   });
 
   it("empty diff: rejects without running the tests", async () => {

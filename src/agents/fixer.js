@@ -65,9 +65,22 @@ export function buildInstructions(issue) {
     "- Change as little as possible; touch nothing unrelated to this issue.",
     "- Keep public behaviour exactly the same.",
     "- Do not edit tests unless the fix needs it.",
+    "- Never add NOSONAR, eslint-disable, noinspection, @ts-ignore, @ts-expect-error or any other comment or annotation that silences a rule. Fix the code itself.",
+    "- If the issue cannot be fixed without changing behaviour, change nothing and say so.",
     "- Do not commit, push or create branches.",
     "- Run npm test before finishing and make sure it passes."
   ].join("\n");
+}
+
+const SUPPRESSION = /NOSONAR|eslint-disable|noinspection|@ts-ignore|@ts-expect-error/i;
+export const SUPPRESSION_REASON = "suppression comment instead of a fix";
+
+/** The added lines of a unified diff that silence a rule instead of fixing it. */
+export function findSuppressions(diffText) {
+  return String(diffText ?? "")
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("+") && !line.startsWith("+++") && SUPPRESSION.test(line))
+    .map((line) => line.slice(1));
 }
 
 /** The tirion argument array for one issue. */
@@ -122,6 +135,7 @@ export function pickIssue(store, key) {
  *   ready         tests pass and there is a diff (status testing, step tests_passed)
  *   rejected      given up on the issue
  *   requeued      a failed Tirion attempt; the issue is queued for another try
+ *   skipped       the change only added a suppression comment; it was discarded and the issue skipped
  *   retry_later   Tirion lost its provider connection (exit 75); the issue is queued again
  *   rate_limited  Tirion hit a usage/rate limit; the issue is queued again; wait `waitMs` first
  */
@@ -221,6 +235,16 @@ export async function fix({ config, store, logger, issueKey, runTirion = runTiri
       log.warn("tirion attempt failed; re-queued", { key, attempt: issue.attempts, reason });
       await requeue(issue, { reason, uncount: false });
       return done("requeued", { reason });
+    }
+    // Deterministic guard: a change that only silences the rule is discarded, never tested or committed.
+    await git("add", "-N", ".");
+    const diff = await git("diff", "HEAD");
+    const suppressions = findSuppressions(diff.stdout);
+    if (suppressions.length > 0) {
+      await discard(issue.branch);
+      store.update(key, { status: "skipped", step: null, branch: null, reason: SUPPRESSION_REASON });
+      log.warn("suppression comment instead of a fix; change discarded", { key, lines: suppressions.slice(0, 5) });
+      return done("skipped", { reason: SUPPRESSION_REASON });
     }
     issue = store.update(key, { status: "testing", step: "fixed", sessionId: parsed.sessionId, summary: summarize(parsed.finalText) });
     log.info("tirion finished", { key, outcome: parsed.outcome, sessionId: parsed.sessionId, usage: parsed.usage, summary: issue.summary });

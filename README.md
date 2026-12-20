@@ -74,6 +74,10 @@ passed, then writes the morning report. Ctrl-C (SIGINT/SIGTERM) pauses cleanly; 
 3. Run `npm start` again. The log shows `RESUMING after crash: ...`, the unfinished issue continues
    from its saved step, and finished issues are not redone. The report counts restarts and resumes.
 
+## How it stays honest
+
+Suppression comments (`NOSONAR`, `eslint-disable`, `noinspection`, `@ts-ignore`, `@ts-expect-error`) are rejected: if Tirion only silences a rule, the change is discarded and the issue is skipped, never committed. The Morning Report counts only the shift's own work; merges from earlier shifts appear as one "Already merged before this shift" line.
+
 ## Logs and reports
 
 - `runs/night-<YYYY-MM-DD>.log`: one readable line per event; `runs/night-<YYYY-MM-DD>.jsonl`: the same as JSON.

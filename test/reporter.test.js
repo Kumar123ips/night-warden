@@ -13,6 +13,7 @@ const EVENTS = [
   { ts: "2026-12-20T01:00:00.000Z", level: "info", agent: "night-shift", message: "SHIFT START", data: { runId: "r1", startedAt: "2026-12-20T01:00:00.000Z" } },
   { ts: "2026-12-20T01:10:00.000Z", level: "warn", agent: "fixer", message: "RATE_LIMITED", data: { key: "K1" } },
   { ts: "2026-12-20T02:30:00.000Z", level: "info", agent: "gatekeeper", message: "merged", data: { key: "K1", prNumber: 5 } },
+  ...["K2", "K3", "K4", "K5"].map((key, i) => ({ ts: `2026-12-20T02:4${i}:00.000Z`, level: "warn", agent: "fixer", message: "rejected", data: { key, reason: "x" } })),
   { ts: "2026-12-20T03:00:00.000Z", level: "warn", agent: "night-shift", message: "RESUMING after crash: K3", data: { runId: "r2" } },
   { ts: "2026-12-20T03:00:01.000Z", level: "info", agent: "night-shift", message: "SHIFT START", data: { runId: "r2", continuingShift: true } },
   { ts: "2026-12-20T03:30:00.000Z", level: "warn", agent: "gatekeeper", message: "NEEDS_HUMAN: quality gate timed out; PR left open", data: { key: "K5", prNumber: 9 } },
@@ -59,7 +60,7 @@ describe("reporter", () => {
     const { store, config, runs } = fixture();
     const result = await report({ config, store, logDir: runs, writeHeadline: async () => "Omega says: a fine night" });
     assert.equal(result.date, "2026-12-20");
-    assert.deepEqual(result.summary.numbers, { shiftLength: "7h 00m", issuesSeen: 6, merged: 1, rejected: 4, skipped: 1, rateLimitWaits: 1, restarts: 1, resumes: 1 });
+    assert.deepEqual(result.summary.numbers, { shiftLength: "7h 00m", issuesSeen: 6, merged: 1, mergedBefore: 0, rejected: 4, skipped: 1, rateLimitWaits: 1, restarts: 1, resumes: 1 });
     const md = readFileSync(join(runs, "morning-report-2026-12-20.md"), "utf8");
     assert.match(md, /Omega says: a fine night/);
     assert.match(md, /\[#5\]\(https:\/\/github\.com\/team\/express\/pull\/5\)/);
@@ -92,6 +93,39 @@ describe("reporter", () => {
     assert.match(readFileSync(join(dir, "logs", "night-2026-12-20.log"), "utf8"), /headline model failed/);
     const slow = await report({ config, store, logDir: runs, headlineTimeoutMs: 10, writeHeadline: () => new Promise(() => {}) });
     assert.equal(slow.headline, templateHeadline(slow.summary.numbers));
+  });
+
+  it("counts only this shift's merges and rejections", async () => {
+    const dir = tempDir();
+    const store = new StateStore({ file: join(dir, "state", "progress.json"), now: steppingClock() });
+    for (let n = 1; n <= 6; n += 1) {
+      store.addIssue(issue(n));
+      store.update(`K${n}`, { status: "merged", prNumber: 10 + n });
+    }
+    store.update("K6", { status: "rejected", reason: "gate timeout" });
+    const runs = join(dir, "runs");
+    mkdirSync(runs);
+    const events = [
+      { ts: "2026-12-19T22:00:00.000Z", level: "info", agent: "gatekeeper", message: "merged", data: { key: "K1", prNumber: 11 } },
+      { ts: "2026-12-19T23:00:00.000Z", level: "info", agent: "gatekeeper", message: "merged", data: { key: "K2", prNumber: 12 } },
+      { ts: "2026-12-20T01:00:00.000Z", level: "info", agent: "night-shift", message: "SHIFT START", data: { startedAt: "2026-12-20T01:00:00.000Z" } },
+      ...[3, 4, 5].map((n) => ({ ts: `2026-12-20T02:0${n}:00.000Z`, level: "info", agent: "gatekeeper", message: "merged", data: { key: `K${n}`, prNumber: 10 + n } }))
+    ];
+    for (const day of ["2026-12-19", "2026-12-20"]) {
+      const lines = events.filter((e) => e.ts.startsWith(day)).map((e) => JSON.stringify(e));
+      writeFileSync(join(runs, `night-${day}.jsonl`), `${lines.join("\n")}\n`);
+    }
+    writeFileSync(join(dir, "state", "shift.json"), JSON.stringify({ startedAt: "2026-12-20T01:00:00.000Z" }));
+    const result = await report({ config: { targetGithubRepo: "t/r" }, store, logDir: runs, writeHeadline: async () => "h" });
+    assert.equal(result.summary.numbers.merged, 3);
+    assert.equal(result.summary.numbers.mergedBefore, 2);
+    assert.equal(result.summary.numbers.rejected, 0);
+    assert.equal(result.summary.numbers.issuesSeen, 6);
+    assert.deepEqual(result.summary.merged.map((m) => m.key), ["K3", "K4", "K5"]);
+    const md = readFileSync(result.markdownFile, "utf8");
+    assert.match(md, /Already merged before this shift: 2/);
+    assert.doesNotMatch(md, /pull\/11\)/);
+    assert.match(readFileSync(result.htmlFile, "utf8"), /Already merged before this shift: 2/);
   });
 
   it("reports an empty night without failing", async () => {

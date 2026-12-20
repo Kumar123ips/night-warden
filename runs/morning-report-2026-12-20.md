@@ -1,6 +1,6 @@
 # Morning report 2026-12-20
 
-**Omega's night shift: 27 of 35 bugs squashed in 6h 06m, with 8 politely skipped, zero rejections, and not a single crash to interrupt the snoring.**
+**Omega clocked in for 6h 06m, merged 25 of 35 bugs without a single rejection or rate-limit nap, and left 8 for a human to deal with while you slept.**
 
 ## Numbers
 
@@ -8,19 +8,19 @@
 | --- | --- |
 | Shift length | 6h 06m |
 | Issues seen | 35 |
-| Merged | 27 |
+| Merged | 25 |
 | Rejected | 0 |
 | Skipped | 8 |
 | Rate-limit waits | 0 |
 | Restarts | 0 |
 | Resumes after a crash | 0 |
 
+Already merged before this shift: 2
+
 ## Merged PRs
 
 | PR | Sonar rule | File | Tirion's summary |
 | --- | --- | --- | --- |
-| [#1](https://github.com/Kumar123ips/express/pull/1) | javascript:S1848 | test/view.js | I fixed the issue in `test/view.js` line 9 by changing `new View('name')` to `return new View('name')`. Returning the object means it's used, which clears S1848. The test still checks that the constructor throws the "No default engine…" error, so its behaviour is the same. I had to edit the test be… |
-| [#2](https://github.com/Kumar123ips/express/pull/2) | javascript:S7773 | lib/utils.js | I fixed the issue: on line 111 of `lib/utils.js`, `parseFloat(value)` is now `Number.parseFloat(value)`. Behaviour doesn't change because `Number.parseFloat` is the same function as the global `parseFloat`. Nothing else was touched. `npm test` passed: all 1290 tests. |
 | [#3](https://github.com/Kumar123ips/express/pull/3) | javascript:S7773 | lib/response.js | I changed `isNaN(maxAge)` to `Number.isNaN(maxAge)` at `lib/response.js` line 768. `npm test` passes (1290 of 1290). Behaviour is the same because `maxAge` is already a number at that point (`opts.maxAge - 0`). The global `isNaN` coerces its argument first, and `Number.isNaN` doesn't, but there is … |
 | [#4](https://github.com/Kumar123ips/express/pull/4) | javascript:S7773 | test/res.status.js | I fixed the S7773 issue in `test/res.status.js` at line 196 by changing `res.status(NaN)` to `res.status(Number.NaN)`. `npm test` passes with 1290 of 1290 tests. The edit was in a test file because that's where the flagged line is. It changes how `NaN` is written, not what the test checks. |
 | [#5](https://github.com/Kumar123ips/express/pull/5) | javascript:S1313 | test/req.ip.js | I removed the hardcoded `'10.0.0.4'` from line 51 of `test/req.ip.js`. `npm test` passes (1290 of 1290). It was a fourth argument to `.set(...)`, which only takes a header name and a value, so it was ignored and the test behaves the same. |
@@ -149,3 +149,4 @@ No rejections.
 
 - 20:19 scout scan: 0 queued, 0 skipped
 - 20:39 scout scan: 0 queued, 0 skipped
+- 20:54 shift ended

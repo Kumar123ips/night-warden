@@ -90,8 +90,12 @@ export function summarize({ issues, events, repo, shift }) {
   const byStatus = (status) => issues.filter((issue) => issue.status === status);
   const prUrl = (n) => (repo && n ? `https://github.com/${repo}/pull/${n}` : null);
 
-  const merged = byStatus("merged").map((i) => ({ key: i.key, rule: i.rule, file: i.file, line: i.line, prNumber: i.prNumber, prUrl: prUrl(i.prNumber), summary: i.summary ?? i.message ?? "" }));
-  const rejected = byStatus("rejected").map((i) => ({ key: i.key, rule: i.rule, file: i.file, prNumber: i.prNumber, kind: classifyRejection(i.reason), reason: i.reason ?? "no reason recorded" }));
+  const keysOf = (match) => new Set(inShift.filter((e) => match(e.message) && e.data?.key).map((e) => e.data.key));
+  const mergedInShift = keysOf((m) => m === "merged");
+  const rejectedInShift = keysOf((m) => m.startsWith("rejected"));
+  const mergedBefore = byStatus("merged").filter((i) => !mergedInShift.has(i.key)).length;
+  const merged = byStatus("merged").filter((i) => mergedInShift.has(i.key)).map((i) => ({ key: i.key, rule: i.rule, file: i.file, line: i.line, prNumber: i.prNumber, prUrl: prUrl(i.prNumber), summary: i.summary ?? i.message ?? "" }));
+  const rejected = byStatus("rejected").filter((i) => rejectedInShift.has(i.key)).map((i) => ({ key: i.key, rule: i.rule, file: i.file, prNumber: i.prNumber, kind: classifyRejection(i.reason), reason: i.reason ?? "no reason recorded" }));
   const skipped = byStatus("skipped").map((i) => ({ key: i.key, rule: i.rule, file: i.file, reason: i.reason ?? "no reason recorded" }));
   const needsHuman = inShift
     .filter((e) => e.message.startsWith("NEEDS_HUMAN"))
@@ -101,6 +105,7 @@ export function summarize({ issues, events, repo, shift }) {
     shiftLength: startMs !== null && endMs !== null ? formatDuration(endMs - startMs) : "unknown",
     issuesSeen: issues.length,
     merged: merged.length,
+    mergedBefore,
     rejected: rejected.length,
     skipped: skipped.length,
     rateLimitWaits: inShift.filter((e) => e.message === "RATE_LIMITED").length,
@@ -200,6 +205,7 @@ export function renderMarkdown({ date, headline, summary }) {
   const s = summary;
   const out = [`# Morning report ${date}`, "", `**${headline}**`, "", "## Numbers", "", "| What | Value |", "| --- | --- |"];
   for (const [label, key] of NUMBER_LABELS) out.push(`| ${label} | ${s.numbers[key]} |`);
+  out.push("", `Already merged before this shift: ${s.numbers.mergedBefore}`);
   out.push("", "## Merged PRs", "");
   if (s.merged.length === 0) out.push("Nothing merged tonight.");
   else {
@@ -254,7 +260,7 @@ export function renderHtml({ date, headline, summary }) {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Morning report ${e(date)}</title><style>${CSS}</style></head>
 <body><h1>Morning report ${e(date)}</h1><p class="headline">${e(headline)}</p>
-<h2>Numbers</h2><div class="grid">${cards}</div>
+<h2>Numbers</h2><div class="grid">${cards}</div><p>Already merged before this shift: ${e(s.numbers.mergedBefore)}</p>
 <h2>Merged PRs</h2>${htmlMergedTable(s.merged, e)}
 <h2>What went wrong</h2>${wrong}
 <h2>Needs a human</h2>${human.length === 0 ? "<p>Nothing is waiting for a human.</p>" : `<ul>${human.join("")}</ul>`}
