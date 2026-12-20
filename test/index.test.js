@@ -7,7 +7,6 @@ import { describe, it } from "node:test";
 import { FIXER, fix } from "../src/agents/fixer.js";
 import { GATEKEEPER, guard } from "../src/agents/gatekeeper.js";
 import { REPORTER, report } from "../src/agents/reporter.js";
-import { SCOUT, scout } from "../src/agents/scout.js";
 import { nightShift } from "../src/index.js";
 import { createLogger } from "../src/lib/log.js";
 import { StateStore } from "../src/lib/state.js";
@@ -18,7 +17,6 @@ const CONFIG = { targetGithubRepo: "team-graveyard/express", targetBaseBranch: "
 
 describe("agent stubs", () => {
   const agents = [
-    [SCOUT, scout],
     [FIXER, fix],
     [GATEKEEPER, guard],
     [REPORTER, report]
