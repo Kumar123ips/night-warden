@@ -1,0 +1,170 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { pickIssue as pickFix } from "../src/agents/fixer.js";
+import { pickIssue as pickGate } from "../src/agents/gatekeeper.js";
+import { HOUR_MS, MINUTE_MS, nightShift, ShiftPaused } from "../src/index.js";
+import { createLogger } from "../src/lib/log.js";
+import { StateStore } from "../src/lib/state.js";
+import { tempDir } from "./helpers.js";
+
+const CONFIG = {
+  targetGithubRepo: "team-graveyard/express",
+  targetBaseBranch: "master",
+  sonar: { host: "https://sonarcloud.io", projectKey: "k", org: "o" },
+  omegaBackend: "claude-code",
+  maxFixesPerNight: 3,
+  runHours: 7,
+  tirionTimeoutSeconds: 900
+};
+const crash = () => Object.assign(new Error("simulated crash"), { fatal: true });
+
+/** A world with a virtual clock; sleeping moves the clock instead of waiting. */
+function world({ dir = tempDir(), config = CONFIG } = {}) {
+  const clock = { ms: Date.parse("2026-12-20T01:00:00.000Z") };
+  const now = () => new Date(clock.ms);
+  const sleeps = [];
+  const sleep = async (ms) => {
+    sleeps.push(ms);
+    clock.ms += ms;
+  };
+  const logger = createLogger({ dir, agent: "night-shift", now });
+  const open = () => new StateStore({ file: join(dir, "progress.json"), now });
+  const lines = () => readFileSync(join(dir, "night-2026-12-20.log"), "utf8");
+  return { dir, clock, now, sleeps, sleep, logger, open, lines, config };
+}
+
+/** Fake agents that touch the real store the way the real ones do, step by step. */
+function fakeAgents({ keys = [], crashAt = null, rate = 0, calls = [] } = {}) {
+  let scouted = false;
+  let rateLeft = rate;
+  return {
+    calls,
+    scout: async ({ store }) => {
+      calls.push("scout");
+      const queued = [];
+      if (!scouted) for (const key of keys) if (store.addIssue({ key, rule: "r" }).added) queued.push(key);
+      scouted = true;
+      return { queued };
+    },
+    fix: async ({ store }) => {
+      const issue = pickFix(store);
+      if (!issue) return { outcome: "idle", key: null };
+      if (rateLeft > 0 && issue.status === "queued") {
+        rateLeft -= 1;
+        return { outcome: "rate_limited", key: issue.key, waitMs: 30 * MINUTE_MS };
+      }
+      calls.push(`fix:${issue.key}:${issue.step ?? issue.status}`);
+      if (issue.status === "queued") store.update(issue.key, { status: "fixing", step: "tirion", branch: `b-${issue.key}` });
+      if (crashAt === `${issue.key}:fix`) throw crash();
+      store.update(issue.key, { status: "testing", step: "tests_passed" });
+      return { outcome: "ready", key: issue.key };
+    },
+    guard: async ({ store }) => {
+      const issue = pickGate(store);
+      calls.push(`guard:${issue.key}:${issue.status}`);
+      if (issue.status === "testing") store.update(issue.key, { status: "pr_open", prNumber: 7 });
+      if (crashAt === `${issue.key}:gate`) throw crash();
+      store.update(issue.key, { status: "merged" });
+      return { outcome: "merged", key: issue.key };
+    },
+    report: async () => calls.push("report")
+  };
+}
+
+describe("nightShift", () => {
+  it("runs scout, fixer and gatekeeper per issue until the merge limit, then reports", async () => {
+    const w = world();
+    const agents = fakeAgents({ keys: ["A", "B", "C", "D"] });
+    const result = await nightShift({ config: CONFIG, store: w.open(), logger: w.logger, agents, now: w.now, sleep: w.sleep, runId: "r1" });
+    assert.equal(result.status, "ended");
+    assert.equal(result.merged, 3);
+    assert.deepEqual(agents.calls.filter((c) => c.startsWith("guard")), ["guard:A:testing", "guard:B:testing", "guard:C:testing"]);
+    assert.equal(agents.calls.at(-1), "report");
+    const lines = w.lines();
+    assert.match(lines, /SHIFT START .*"runId":"r1"/);
+    assert.match(lines, /SHIFT END/);
+    assert.doesNotMatch(lines, /RESUMING/);
+  });
+
+  it("never logs the token", async () => {
+    const w = world();
+    const config = { ...CONFIG, maxFixesPerNight: 1 };
+    Object.defineProperty(config.sonar, "token", { value: "super-secret-token", enumerable: false });
+    await nightShift({ config, store: w.open(), logger: w.logger, agents: fakeAgents({ keys: ["A"] }), now: w.now, sleep: w.sleep });
+    assert.equal(w.lines().includes("super-secret-token"), false);
+  });
+
+  it("sleeps 30 minutes on a Fixer rate limit and logs it with heartbeats", async () => {
+    const w = world();
+    const agents = fakeAgents({ keys: ["A"], rate: 1 });
+    const config = { ...CONFIG, maxFixesPerNight: 1 };
+    await nightShift({ config, store: w.open(), logger: w.logger, agents, now: w.now, sleep: w.sleep });
+    assert.deepEqual(w.sleeps, [10, 10, 10].map((m) => m * MINUTE_MS));
+    assert.match(w.lines(), /rate limit; sleeping 30 minutes/);
+    assert.equal(w.lines().match(/HEARTBEAT/g).length, 3);
+    assert.match(w.lines(), /HEARTBEAT {.*"merged":0,"rejected":0,"queued":1/);
+  });
+
+  it("sleeps 20 minutes on an empty queue, lets Scout look again and scouts every 2 hours", async () => {
+    const w = world();
+    const agents = fakeAgents();
+    const config = { ...CONFIG, runHours: 3 };
+    const result = await nightShift({ config, store: w.open(), logger: w.logger, agents, now: w.now, sleep: w.sleep });
+    assert.equal(result.status, "ended");
+    assert.equal(w.sleeps.reduce((a, b) => a + b, 0), 3 * HOUR_MS);
+    assert.ok(w.sleeps.every((ms) => ms <= 10 * MINUTE_MS));
+    assert.equal(agents.calls.filter((c) => c === "scout").length, 9);
+    assert.equal(w.lines().match(/HEARTBEAT/g).length, 18);
+  });
+
+  it("pauses cleanly when the signal aborts: logs SHIFT PAUSED and keeps the state", async () => {
+    const w = world();
+    const controller = new AbortController();
+    const agents = fakeAgents({ keys: ["A"] });
+    const sleep = async () => {
+      controller.abort();
+      throw new ShiftPaused();
+    };
+    const config = { ...CONFIG, maxFixesPerNight: 5 };
+    const result = await nightShift({ config, store: w.open(), logger: w.logger, agents, now: w.now, sleep, signal: controller.signal });
+    assert.equal(result.status, "paused");
+    assert.match(w.lines(), /SHIFT PAUSED/);
+    assert.doesNotMatch(w.lines(), /SHIFT END/);
+    assert.equal(agents.calls.includes("report"), false);
+    assert.equal(w.open().get("A").status, "merged");
+  });
+
+  for (const [where, status, step] of [["fix", "fixing", "tirion"], ["gate", "pr_open", null]]) {
+    it(`resumes the in-progress issue after a crash during ${where} without repeating merged issues`, async () => {
+      const w = world();
+      const calls = [];
+      const keys = ["A", "B", "C"];
+      await assert.rejects(
+        nightShift({ config: CONFIG, store: w.open(), logger: w.logger, agents: fakeAgents({ keys, calls, crashAt: `B:${where}` }), now: w.now, sleep: w.sleep, runId: "first" }),
+        /simulated crash/
+      );
+      const saved = w.open();
+      assert.equal(saved.get("A").status, "merged");
+      assert.equal(saved.get("B").status, status);
+      assert.equal(saved.get("B").step, step ?? "tests_passed");
+
+      calls.length = 0;
+      const result = await nightShift({ config: CONFIG, store: saved, logger: w.logger, agents: fakeAgents({ keys, calls }), now: w.now, sleep: w.sleep, runId: "second" });
+      assert.equal(result.status, "ended");
+      assert.equal(result.merged, 3);
+      assert.equal(calls.some((c) => c.includes(":A:")), false, "merged issue A was repeated");
+      assert.equal(calls.filter((c) => c.startsWith("guard:B")).length, 1);
+      if (where === "fix") assert.ok(calls.includes("fix:B:tirion"), "B did not resume at step tirion");
+      else {
+        assert.ok(calls.includes("guard:B:pr_open"), "B did not resume at its open PR");
+        assert.equal(calls.some((c) => c.startsWith("fix:B")), false);
+      }
+      const lines = w.lines();
+      assert.match(lines, new RegExp(`RESUMING after crash: B \\(${status}, step ${step ?? "tests_passed"}`));
+      assert.match(lines, /"runId":"second"/);
+      assert.equal(new StateStore({ file: join(w.dir, "progress.json") }).counts().merged, 3);
+    });
+  }
+});
