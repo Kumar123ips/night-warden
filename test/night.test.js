@@ -191,14 +191,17 @@ function fakeEngine(store, { outcomes = {}, threads = [], failWith = null, calls
 }
 
 describe("nightShift with the omega engine", () => {
-  const shift = (w, agents, config = OMEGA, extra = {}) => nightShift({ config, store: w.open(), logger: w.logger, agents, now: w.now, sleep: w.sleep, ...extra });
+  // The fake engine and the night loop must share one store instance, as the real engine does.
+  const shared = new WeakMap();
+  const storeOf = (w) => shared.get(w) ?? shared.set(w, w.open()).get(w);
+  const shift = (w, agents, config = OMEGA, extra = {}) => nightShift({ config, store: storeOf(w), logger: w.logger, agents, now: w.now, sleep: w.sleep, ...extra });
 
   it("runs every issue through the engine, an unfinished one first, and never calls the classic Fixer or Gatekeeper", async () => {
     const w = world();
-    const store = w.open();
+    const store = storeOf(w);
     store.addIssue({ key: "OLD", rule: "r" });
     store.update("OLD", { status: "gate_wait", branch: "b", prNumber: 4 });
-    const engine = fakeEngine(w.open(), { threads: ["OLD"] });
+    const engine = fakeEngine(store, { threads: ["OLD"] });
     const classic = fakeAgents({ keys: ["A", "B"] });
     const agents = { ...classic, engine, fix: async () => assert.fail("classic fixer"), guard: async () => assert.fail("classic gatekeeper") };
     const result = await shift(w, agents, { ...OMEGA, maxFixesPerNight: 3 });
@@ -210,32 +213,32 @@ describe("nightShift with the omega engine", () => {
 
   it("names an unfinished issue that has no Omega checkpoint", async () => {
     const w = world();
-    const store = w.open();
+    const store = storeOf(w);
     store.addIssue({ key: "OLD", rule: "r" });
     store.update("OLD", { status: "fixing", step: "tirion", branch: "b" });
-    await shift(w, { ...fakeAgents(), engine: fakeEngine(w.open()) }, { ...OMEGA, maxFixesPerNight: 1 });
+    await shift(w, { ...fakeAgents(), engine: fakeEngine(store) }, { ...OMEGA, maxFixesPerNight: 1 });
     assert.match(w.lines(), /RESUMING after crash: OLD \(no omega checkpoint; progress fixing, step tirion\)/);
   });
 
   it("waits after a rate limit and a lost connection, and sleeps on an empty queue", async () => {
     const w = world();
-    const agents = { ...fakeAgents({ keys: ["A"] }), engine: fakeEngine(w.open(), { outcomes: { A: "rate_limited" } }) };
+    const agents = { ...fakeAgents({ keys: ["A"] }), engine: fakeEngine(storeOf(w), { outcomes: { A: "rate_limited" } }) };
     await shift(w, agents, { ...OMEGA, runHours: 1 });
     assert.match(w.lines(), /Fixer hit a rate limit; sleeping 30 minutes/);
 
     const lost = world();
-    const engine = fakeEngine(lost.open(), { outcomes: { A: "retry_later" } });
+    const engine = fakeEngine(storeOf(lost), { outcomes: { A: "retry_later" } });
     await shift(lost, { ...fakeAgents({ keys: ["A"] }), engine }, { ...OMEGA, runHours: 1 });
     assert.match(lost.lines(), /lost its provider connection; sleeping 5 minutes/);
 
     const empty = world();
-    await shift(empty, { ...fakeAgents(), engine: fakeEngine(empty.open()) }, { ...OMEGA, runHours: 1 });
+    await shift(empty, { ...fakeAgents(), engine: fakeEngine(storeOf(empty)) }, { ...OMEGA, runHours: 1 });
     assert.match(empty.lines(), /queue is empty; sleeping 20 minutes/);
   });
 
   it("rejects the issue and forgets its thread after three failed workflow runs", async () => {
     const w = world();
-    const engine = fakeEngine(w.open(), { failWith: new Error("gh is down") });
+    const engine = fakeEngine(storeOf(w), { failWith: new Error("gh is down") });
     await shift(w, { ...fakeAgents({ keys: ["A"] }), engine }, { ...OMEGA, runHours: 2 });
     assert.equal(w.open().get("A").status, "rejected");
     assert.match(w.open().get("A").reason, /workflow failed 3 times: gh is down/);
@@ -244,11 +247,26 @@ describe("nightShift with the omega engine", () => {
 
   it("pauses (and keeps the issue) when the engine is stopped by SIGINT", async () => {
     const w = world();
-    const engine = fakeEngine(w.open(), { failWith: new ShiftPaused() });
+    const engine = fakeEngine(storeOf(w), { failWith: new ShiftPaused() });
     const result = await shift(w, { ...fakeAgents({ keys: ["A"] }), engine });
     assert.equal(result.status, "paused");
     assert.equal(w.open().get("A").status, "queued");
     assert.match(w.lines(), /SHIFT PAUSED/);
+  });
+
+  it("sleeps at least a minute when an iteration makes no progress, instead of spinning", async () => {
+    const w = world();
+    const engine = fakeEngine(storeOf(w), { outcomes: { A: "other" } });
+    await shift(w, { ...fakeAgents({ keys: ["A"] }), engine }, { ...OMEGA, runHours: 1 });
+    assert.ok(engine.calls.length <= 60, `spun ${engine.calls.length} times`);
+    assert.ok(w.sleeps.every((ms) => ms >= MINUTE_MS));
+    assert.match(w.lines(), /made no progress; sleeping 1 minute/);
+
+    const classic = world();
+    const agents = { ...fakeAgents(), fix: async () => ({ outcome: "nothing", key: null }) };
+    await nightShift({ config: { ...CONFIG, runHours: 1 }, store: classic.open(), logger: classic.logger, agents, now: classic.now, sleep: classic.sleep });
+    assert.ok(classic.sleeps.length > 0 && classic.sleeps.length <= 60);
+    assert.match(classic.lines(), /made no progress/);
   });
 
   it("hands the abort signal to the classic Fixer so SIGINT can stop Tirion", async () => {

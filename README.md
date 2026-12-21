@@ -16,6 +16,7 @@ safe fix at a time.
 | **Scout** | Fetches open SonarQube issues, keeps the small and safe ones (by rule and severity), ranks them and queues them. Omega writes a one-sentence safety note per issue; if the model fails, rule-based notes are used. |
 | **Fixer** | Takes one queued issue, makes a branch, hands the change to **Tirion**, then runs the target repo's tests. Empty diffs and failing tests are rejected. |
 | **Gatekeeper** | Commits, pushes and opens the PR, waits for the SonarQube quality gate on the PR, and merges only if the gate passes. |
+| **Reviewer** | Omega engine only: an Omega agent that writes a short review of the change and posts it on the PR. It cannot merge or block; the quality gate alone decides. |
 | **Reporter** | Writes the morning report (Markdown and HTML) from the state and the night's log. Omega writes the one-line headline. |
 
 ## Architecture
@@ -33,6 +34,34 @@ flowchart LR
   M --> P[Reporter<br/>morning report]
   R --> P
 ```
+
+### Omega engine (default): the `fix-issue` workflow
+
+With `NIGHT_ENGINE=omega` each issue runs as a durable Omega workflow (`src/workflow/fix-issue.js`),
+one thread per issue key. Omega checkpoints after every node into `state/omega-runs.json`.
+
+```mermaid
+flowchart LR
+  Q[queued issue] --> FX[fixer<br/>Tirion + tests]
+  FX --> D{decide-tests}
+  D -->|pass| O[gatekeeper-open<br/>commit, push, PR]
+  D -->|fail, skipped, retry| REC[record]
+  O --> GW[gate-wait<br/>SonarQube PR gate]
+  GW -->|OK| RV[reviewer<br/>Omega agent]
+  GW -->|timeout| REC
+  RV --> MR[merge-or-reject]
+  MR --> REC
+  REC --> P[Reporter]
+  FX -.checkpoint after each node.-> CK[(state/omega-runs.json)]
+  O -.-> CK
+  GW -.-> CK
+  MR -.-> CK
+  REC -.-> PR[(state/progress.json)]
+```
+
+`state/progress.json` stays the record the Scout and Reporter read. `NIGHT_ENGINE=classic` runs the
+older Fixer then Gatekeeper loop instead (no workflow, no checkpoint store). If a loop iteration
+makes no progress (nothing finished, no sleep), the night loop sleeps one minute before trying again.
 
 Omega agents never edit code themselves: the Fixer hands **every** code change to Tirion, which works
 in its own branch of the target repo. Nothing reaches the base branch without passing the tests and
@@ -73,6 +102,9 @@ passed, then writes the morning report. Ctrl-C (SIGINT/SIGTERM) pauses cleanly; 
 2. Kill it hard: `kill -9 <pid>` (or pull the power).
 3. Run `npm start` again. The log shows `RESUMING after crash: ...`, the unfinished issue continues
    from its saved step, and finished issues are not redone. The report counts restarts and resumes.
+   With the Omega engine the log names the checkpoint, e.g. `RESUMING after crash: KEY (omega checkpoint gatekeeper-open)`:
+   the thread continues after its last finished node, so there is no second Tirion run and no second PR.
+   Set `NIGHT_ENGINE=omega` (default) or `NIGHT_ENGINE=classic` in `.env` to pick the engine.
 
 ## How it stays honest
 

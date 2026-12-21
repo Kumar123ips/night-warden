@@ -28,6 +28,7 @@ export const HEARTBEAT_EVERY_MS = 10 * MINUTE_MS;
 export const EMPTY_QUEUE_WAIT_MS = 20 * MINUTE_MS;
 export const RATE_LIMIT_WAIT_MS = 30 * MINUTE_MS;
 export const RETRY_WAIT_MS = 5 * MINUTE_MS;
+export const NO_PROGRESS_WAIT_MS = MINUTE_MS;
 export const MAX_CONSECUTIVE_ERRORS = 3;
 export { UNFINISHED_STATUSES };
 
@@ -105,10 +106,12 @@ export async function nightShift({
     log.info("HEARTBEAT", { runId, ...summary(), what });
   };
 
+  let slept = false;
   /** Sleeps up to `ms` (never past the deadline), with a HEARTBEAT every 10 minutes. */
   const wait = async (ms, what) => {
     let left = Math.max(0, Math.min(ms, deadline - nowMs()));
     while (left > 0) {
+      slept = true;
       const chunk = Math.min(left, HEARTBEAT_EVERY_MS);
       await sleep(chunk);
       left -= chunk;
@@ -116,6 +119,7 @@ export async function nightShift({
     }
   };
   const gateSleep = async (ms) => {
+    slept = true;
     await sleep(ms);
     heartbeat("waiting for the quality gate");
   };
@@ -189,6 +193,7 @@ export async function nightShift({
     return finishedRun;
   };
 
+  const settled = () => counts().merged + counts().rejected + counts().skipped;
   const finished = () => mergedTonight() >= config.maxFixesPerNight || nowMs() >= deadline;
 
   try {
@@ -197,6 +202,8 @@ export async function nightShift({
       if (scoutNow || nowMs() - lastScout >= SCOUT_EVERY_MS) await runScout();
 
       stage = "fixer";
+      slept = false;
+      const settledBefore = settled();
       let result;
       try {
         result = await (engine ? runWorkflow() : runClassic());
@@ -216,6 +223,10 @@ export async function nightShift({
       } else if (result.outcome === "retry_later") {
         log.warn("Fixer lost its provider connection; sleeping 5 minutes", { runId, key: result.key });
         await wait(RETRY_WAIT_MS, "provider connection lost");
+      }
+      if (!slept && settled() === settledBefore) {
+        log.warn("iteration made no progress; sleeping 1 minute so the loop cannot spin", { runId, ...summary() });
+        await wait(NO_PROGRESS_WAIT_MS, "no progress");
       }
     }
   } catch (error) {
