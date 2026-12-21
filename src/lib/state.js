@@ -14,9 +14,11 @@ export const STATE_VERSION = 1;
 export const STATUSES = Object.freeze(["queued", "fixing", "testing", "pr_open", "gate_wait", "merged", "rejected", "skipped"]);
 export const FINAL_STATUSES = Object.freeze(["merged", "rejected", "skipped"]);
 export const IN_FLIGHT_STATUSES = Object.freeze(["fixing", "testing"]);
+/** Statuses of an issue a crash or pause left half way through the fix-and-merge pipeline. */
+export const UNFINISHED_STATUSES = Object.freeze(["fixing", "testing", "pr_open", "gate_wait"]);
 
 const ISSUE_FIELDS = Object.freeze(["key", "rule", "severity", "message", "file", "line"]);
-const UPDATABLE_FIELDS = Object.freeze(["status", "step", "attempts", "branch", "prNumber", "reason", "sessionId", "summary"]);
+const UPDATABLE_FIELDS = Object.freeze(["status", "step", "attempts", "branch", "prNumber", "reason", "sessionId", "summary", "review"]);
 
 const clone = (value) => (value === undefined ? undefined : structuredClone(value));
 

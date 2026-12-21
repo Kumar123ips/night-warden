@@ -8,6 +8,7 @@ import { HOUR_MS, MINUTE_MS, nightShift, ShiftPaused } from "../src/index.js";
 import { createLogger } from "../src/lib/log.js";
 import { StateStore } from "../src/lib/state.js";
 import { tempDir } from "./helpers.js";
+import { ISSUE, createWorld } from "./world.js";
 
 const CONFIG = {
   targetGithubRepo: "team-graveyard/express",
@@ -167,4 +168,131 @@ describe("nightShift", () => {
       assert.equal(new StateStore({ file: join(w.dir, "progress.json") }).counts().merged, 3);
     });
   }
+});
+
+const OMEGA = { ...CONFIG, nightEngine: "omega" };
+
+/** A fake Omega engine over the real store: `run` finishes the issue it is given with `outcomes[key]`. */
+function fakeEngine(store, { outcomes = {}, threads = [], failWith = null, calls = [] } = {}) {
+  return {
+    calls,
+    unfinished: async () =>
+      store.list({ status: ["fixing", "testing", "pr_open", "gate_wait"] }).map((issue) => ({ key: issue.key, status: issue.status, step: issue.step, checkpoint: threads.includes(issue.key) ? "gatekeeper-open" : null, next: [] })),
+    run: async (key) => {
+      calls.push(`run:${key}`);
+      if (failWith) throw failWith;
+      const outcome = outcomes[key] ?? "merged";
+      if (outcome === "merged") store.update(key, { status: "merged" });
+      else store.update(key, { status: "queued" });
+      return { key, outcome, waitMs: outcome === "rate_limited" ? 30 * MINUTE_MS : null };
+    },
+    abandon: async (key) => calls.push(`abandon:${key}`)
+  };
+}
+
+describe("nightShift with the omega engine", () => {
+  const shift = (w, agents, config = OMEGA, extra = {}) => nightShift({ config, store: w.open(), logger: w.logger, agents, now: w.now, sleep: w.sleep, ...extra });
+
+  it("runs every issue through the engine, an unfinished one first, and never calls the classic Fixer or Gatekeeper", async () => {
+    const w = world();
+    const store = w.open();
+    store.addIssue({ key: "OLD", rule: "r" });
+    store.update("OLD", { status: "gate_wait", branch: "b", prNumber: 4 });
+    const engine = fakeEngine(w.open(), { threads: ["OLD"] });
+    const classic = fakeAgents({ keys: ["A", "B"] });
+    const agents = { ...classic, engine, fix: async () => assert.fail("classic fixer"), guard: async () => assert.fail("classic gatekeeper") };
+    const result = await shift(w, agents, { ...OMEGA, maxFixesPerNight: 3 });
+    assert.equal(result.status, "ended");
+    assert.deepEqual(engine.calls, ["run:OLD", "run:A", "run:B"]);
+    assert.match(w.lines(), /RESUMING after crash: OLD \(omega checkpoint gatekeeper-open\)/);
+    assert.match(w.lines(), /fix-issue workflow finished/);
+  });
+
+  it("names an unfinished issue that has no Omega checkpoint", async () => {
+    const w = world();
+    const store = w.open();
+    store.addIssue({ key: "OLD", rule: "r" });
+    store.update("OLD", { status: "fixing", step: "tirion", branch: "b" });
+    await shift(w, { ...fakeAgents(), engine: fakeEngine(w.open()) }, { ...OMEGA, maxFixesPerNight: 1 });
+    assert.match(w.lines(), /RESUMING after crash: OLD \(no omega checkpoint; progress fixing, step tirion\)/);
+  });
+
+  it("waits after a rate limit and a lost connection, and sleeps on an empty queue", async () => {
+    const w = world();
+    const agents = { ...fakeAgents({ keys: ["A"] }), engine: fakeEngine(w.open(), { outcomes: { A: "rate_limited" } }) };
+    await shift(w, agents, { ...OMEGA, runHours: 1 });
+    assert.match(w.lines(), /Fixer hit a rate limit; sleeping 30 minutes/);
+
+    const lost = world();
+    const engine = fakeEngine(lost.open(), { outcomes: { A: "retry_later" } });
+    await shift(lost, { ...fakeAgents({ keys: ["A"] }), engine }, { ...OMEGA, runHours: 1 });
+    assert.match(lost.lines(), /lost its provider connection; sleeping 5 minutes/);
+
+    const empty = world();
+    await shift(empty, { ...fakeAgents(), engine: fakeEngine(empty.open()) }, { ...OMEGA, runHours: 1 });
+    assert.match(empty.lines(), /queue is empty; sleeping 20 minutes/);
+  });
+
+  it("rejects the issue and forgets its thread after three failed workflow runs", async () => {
+    const w = world();
+    const engine = fakeEngine(w.open(), { failWith: new Error("gh is down") });
+    await shift(w, { ...fakeAgents({ keys: ["A"] }), engine }, { ...OMEGA, runHours: 2 });
+    assert.equal(w.open().get("A").status, "rejected");
+    assert.match(w.open().get("A").reason, /workflow failed 3 times: gh is down/);
+    assert.ok(engine.calls.includes("abandon:A"));
+  });
+
+  it("pauses (and keeps the issue) when the engine is stopped by SIGINT", async () => {
+    const w = world();
+    const engine = fakeEngine(w.open(), { failWith: new ShiftPaused() });
+    const result = await shift(w, { ...fakeAgents({ keys: ["A"] }), engine });
+    assert.equal(result.status, "paused");
+    assert.equal(w.open().get("A").status, "queued");
+    assert.match(w.lines(), /SHIFT PAUSED/);
+  });
+
+  it("hands the abort signal to the classic Fixer so SIGINT can stop Tirion", async () => {
+    const w = world();
+    const controller = new AbortController();
+    const seen = [];
+    const agents = fakeAgents({ keys: ["A"] });
+    const fix = agents.fix;
+    agents.fix = async (options) => {
+      seen.push(options.signal);
+      return fix(options);
+    };
+    await nightShift({ config: { ...CONFIG, maxFixesPerNight: 1 }, store: w.open(), logger: w.logger, agents, now: w.now, sleep: w.sleep, signal: controller.signal });
+    assert.equal(seen[0], controller.signal);
+  });
+});
+
+describe("nightShift with the real Omega engine", () => {
+  it("is stopped after gatekeeper-open, then resumes the thread: one PR, one Tirion run, merged", async () => {
+    const dir = tempDir();
+    const clock = { ms: Date.parse("2026-12-20T01:00:00.000Z") };
+    const now = () => new Date(clock.ms);
+    const sleep = async (ms) => void (clock.ms += ms);
+    const scout = async ({ store }) => ({ queued: store.addIssue(ISSUE).added ? [ISSUE.key] : [] });
+    const agents = (engine) => ({ scout, report: async () => {}, engine });
+
+    const controller = new AbortController();
+    const first = createWorld({ dir });
+    const stopAfterPr = async (command, args, options) => {
+      const result = await first.run(command, args, options);
+      if (command === "gh" && args[1] === "create") controller.abort();
+      return result;
+    };
+    const paused = await nightShift({ config: first.config, store: first.store, logger: first.logger, agents: agents(first.engine({ signal: controller.signal, run: stopAfterPr })), now, sleep, signal: controller.signal, runId: "first" });
+    assert.equal(paused.status, "paused");
+    assert.equal(first.store.get(ISSUE.key).status, "pr_open");
+
+    const second = createWorld({ dir });
+    const result = await nightShift({ config: second.config, store: second.store, logger: second.logger, agents: agents(second.engine()), now, sleep, runId: "second" });
+    assert.equal(result.status, "ended");
+    assert.equal(result.merged, 1);
+    assert.match(second.readLog(), new RegExp(`RESUMING after crash: ${ISSUE.key} \\(omega checkpoint gatekeeper-open\\)`));
+    assert.equal(second.count("tirion"), 1);
+    assert.equal(second.count("gh", "pr", "create"), 1);
+    assert.equal(second.count("gh", "pr", "merge"), 1);
+  });
 });

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { FIXER, RATE_LIMIT_WAIT_MS, branchName, buildInstructions, findSuppressions, fix, parseResult, runCommand } from "../src/agents/fixer.js";
 import { createLogger } from "../src/lib/log.js";
+import { ShiftPaused } from "../src/lib/pause.js";
 import { StateStore } from "../src/lib/state.js";
 import { steppingClock, tempDir } from "./helpers.js";
 
@@ -62,9 +63,27 @@ function setup() {
 }
 
 describe("fixer helpers", () => {
-  it("names the branch after the short issue key", () => {
-    assert.equal(branchName(ISSUE), "night-warden/AZx1-abcdefg");
-    assert.equal(branchName({ key: "a/b c" }), "night-warden/abc");
+  it("names the branch after the last 8 characters of the key and a hash of the whole key", () => {
+    assert.equal(branchName(ISSUE), "night-warden/ijklmnop-257d4c");
+    assert.match(branchName({ key: "a/b c" }), /^night-warden\/abc-[0-9a-f]{6}$/);
+    assert.match(branchName({ key: "///" }), /^night-warden\/issue-[0-9a-f]{6}$/);
+  });
+
+  it("gives keys that share a 19-character prefix different branches", () => {
+    const prefix = "AaKZCNPB1XJZqrjEDi5";
+    const names = ["a1b2c3d4", "e5f6g7h8", "e5f6g7h8-x", "a1b2c3d4Z"].map((tail) => branchName({ key: `${prefix}${tail}` }));
+    assert.equal(new Set(names).size, names.length);
+    assert.notEqual(branchName({ key: `${prefix}AAAA1111` }), branchName({ key: `${prefix}BBBB1111` }));
+  });
+
+  it("is stable: the same key always gets the same branch", () => {
+    assert.equal(branchName({ key: "AaKZCNPB1XJZqrjEDi5aXYZ" }), branchName({ key: "AaKZCNPB1XJZqrjEDi5aXYZ", rule: "other" }));
+  });
+
+  it("keeps to the branch shape: prefix, up to 8 safe characters, a dash and 6 hex characters", () => {
+    for (const key of ["AaKZCNPB1XJZqrjEDi5aXYZ", "x", "with spaces & symbols/é_-ok", ISSUE.key]) {
+      assert.match(branchName({ key }), /^night-warden\/[A-Za-z0-9_-]{1,8}-[0-9a-f]{6}$/);
+    }
   });
 
   it("tells Tirion the rule, message, file and line and the house rules", () => {
@@ -124,13 +143,13 @@ describe("fix", () => {
     const issue = store.get(ISSUE.key);
     assert.equal(issue.status, "testing");
     assert.equal(issue.step, "tests_passed");
-    assert.equal(issue.branch, "night-warden/AZx1-abcdefg");
+    assert.equal(issue.branch, "night-warden/ijklmnop-257d4c");
     assert.equal(issue.attempts, 1);
     assert.equal(issue.sessionId, "sess_123");
     assert.equal(issue.summary, "Removed the unused variable `layer` in lib/router.js.");
 
     const git = repo.gitCalls();
-    assert.deepEqual(git.slice(2, 5), ["checkout master", "pull origin master", "checkout -B night-warden/AZx1-abcdefg"]);
+    assert.deepEqual(git.slice(2, 5), ["checkout master", "pull origin master", "checkout -B night-warden/ijklmnop-257d4c"]);
     assert.ok(repo.calls.every((call) => call.cwd === config.targetRepoDir));
     assert.ok(repo.calls.some((call) => call.command === "npm" && call.args.join(" ") === "test"));
 
@@ -156,8 +175,8 @@ describe("fix", () => {
     assert.equal(issue.branch, null);
     assert.equal(repo.repo.dirty, false);
     assert.equal(repo.repo.branch, "master");
-    assert.equal(repo.repo.branches.has("night-warden/AZx1-abcdefg"), false);
-    assert.deepEqual(repo.gitCalls().slice(-4), ["reset --hard", "clean -fd", "checkout master", "branch -D night-warden/AZx1-abcdefg"]);
+    assert.equal(repo.repo.branches.has("night-warden/ijklmnop-257d4c"), false);
+    assert.deepEqual(repo.gitCalls().slice(-4), ["reset --hard", "clean -fd", "checkout master", "branch -D night-warden/ijklmnop-257d4c"]);
   });
 
   it("suppression comment: discards the change, skips the issue and never tests", async () => {
@@ -177,7 +196,7 @@ describe("fix", () => {
     assert.equal(issue.branch, null);
     assert.equal(repo.repo.dirty, false);
     assert.equal(repo.repo.branch, "master");
-    assert.equal(repo.repo.branches.has("night-warden/AZx1-abcdefg"), false);
+    assert.equal(repo.repo.branches.has("night-warden/ijklmnop-257d4c"), false);
     assert.equal(repo.calls.some((call) => call.command === "npm"), false);
     assert.match(readLog(), /WARN {2}\[fixer\] suppression comment/);
   });
@@ -191,7 +210,7 @@ describe("fix", () => {
     assert.equal(result.outcome, "rejected");
     assert.match(store.get(ISSUE.key).reason, /empty diff/);
     assert.equal(repo.calls.some((call) => call.command === "npm"), false);
-    assert.equal(repo.repo.branches.has("night-warden/AZx1-abcdefg"), false);
+    assert.equal(repo.repo.branches.has("night-warden/ijklmnop-257d4c"), false);
   });
 
   it("rate limit: logs RATE_LIMITED, re-queues without counting the attempt and asks for a 30 minute wait", async () => {
@@ -207,7 +226,7 @@ describe("fix", () => {
     assert.equal(issue.status, "queued");
     assert.equal(issue.attempts, 0);
     assert.equal(issue.branch, null);
-    assert.equal(repo.repo.branches.has("night-warden/AZx1-abcdefg"), false);
+    assert.equal(repo.repo.branches.has("night-warden/ijklmnop-257d4c"), false);
     assert.match(readLog(), /WARN {2}\[fixer\] RATE_LIMITED/);
 
     // Rate limits never use up attempts: many in a row still leave the issue queued.
@@ -280,6 +299,61 @@ describe("fix", () => {
     assert.equal(tirion.calls.length, 1);
     assert.equal(restarted.get(ISSUE.key).attempts, 1);
     assert.equal(repo.gitCalls().includes("pull origin master"), false);
-    assert.ok(repo.gitCalls().includes("checkout night-warden/AZx1-abcdefg"));
+    assert.ok(repo.gitCalls().includes("checkout night-warden/ijklmnop-257d4c"));
+  });
+
+  it("keeps the branch an issue already has saved when it starts again", async () => {
+    const { store, logger, config } = setup();
+    store.update(ISSUE.key, { branch: "night-warden/AZx1-abcdefg" });
+    const repo = fakeRepo();
+    const result = await fix({ config, store, logger, run: repo.run, runTirion: fakeTirion(repo.repo, [success]).runTirion });
+    assert.equal(result.outcome, "ready");
+    assert.equal(store.get(ISSUE.key).branch, "night-warden/AZx1-abcdefg");
+    assert.ok(repo.gitCalls().includes("checkout -B night-warden/AZx1-abcdefg"));
+  });
+
+  it("pause during Tirion: ShiftPaused, the issue stays at step tirion and resumes there", async () => {
+    const { file, store, logger, config } = setup();
+    const repo = fakeRepo();
+    const controller = new AbortController();
+    const runTirion = async (args, options) => {
+      assert.equal(options.signal, controller.signal);
+      controller.abort();
+      return { code: 1, stdout: "", stderr: "terminated" };
+    };
+    await assert.rejects(fix({ config, store, logger, run: repo.run, runTirion, signal: controller.signal }), ShiftPaused);
+    const paused = new StateStore({ file }).get(ISSUE.key);
+    assert.equal(paused.status, "fixing");
+    assert.equal(paused.step, "tirion");
+    assert.equal(paused.attempts, 1);
+
+    const tirion = fakeTirion(repo.repo, [success]);
+    const result = await fix({ config, store: new StateStore({ file }), logger, run: repo.run, runTirion: tirion.runTirion });
+    assert.equal(result.outcome, "ready");
+    assert.equal(tirion.calls.length, 1);
+    assert.equal(store.get(ISSUE.key).attempts, 1);
+  });
+
+  it("pause during npm test: ShiftPaused, never rejected, the tests run again on resume", async () => {
+    const { file, store, logger, config } = setup();
+    const repo = fakeRepo();
+    const controller = new AbortController();
+    const run = async (command, args, options) => {
+      if (command === "npm") {
+        assert.equal(options.signal, controller.signal);
+        controller.abort();
+        return { code: 1, stdout: "", stderr: "killed" };
+      }
+      return repo.run(command, args, options);
+    };
+    await assert.rejects(fix({ config, store, logger, run, runTirion: fakeTirion(repo.repo, [success]).runTirion, signal: controller.signal }), ShiftPaused);
+    const paused = new StateStore({ file }).get(ISSUE.key);
+    assert.equal(paused.status, "testing");
+    assert.equal(paused.step, "fixed");
+
+    const tirion = fakeTirion(repo.repo, [success]);
+    const result = await fix({ config, store: new StateStore({ file }), logger, run: repo.run, runTirion: tirion.runTirion });
+    assert.equal(result.outcome, "ready");
+    assert.equal(tirion.calls.length, 0);
   });
 });

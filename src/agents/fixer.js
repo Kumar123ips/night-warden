@@ -8,7 +8,7 @@
  * so a crash at any point resumes at the same step.
  *
  * Steps saved in `issue.step` (status `fixing` unless noted):
- *   branch        setting up the branch (checkout base, pull, create night-warden/<key>)
+ *   branch        setting up the branch (checkout base, pull, create the issue's branch, see branchName)
  *   branched      branch ready, Tirion not started
  *   tirion        Tirion is running (the attempt is already counted)
  *   fixed         Tirion finished; session id and summary saved (status `testing`)
@@ -18,6 +18,8 @@
  * `{ code, stdout, stderr }` and never reject on a non-zero exit.
  */
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { throwIfPaused } from "../lib/pause.js";
 
 export const FIXER = Object.freeze({ name: "fixer", role: "Make one small, safe fix for one issue by handing the code change to Tirion." });
 
@@ -30,10 +32,13 @@ export const SUMMARY_LENGTH = 300;
 const RATE_LIMIT = /\b(?:usage|rate)[\s_-]?limit|too many requests/i;
 const MAX_BUFFER = 64 * 1024 * 1024;
 
-/** Runs `command` with `args` (no shell) and resolves to `{ code, stdout, stderr }`, whatever the exit code. */
-export function runCommand(command, args, { cwd, timeoutMs } = {}) {
+/**
+ * Runs `command` with `args` (no shell) and resolves to `{ code, stdout, stderr }`, whatever the exit code.
+ * Aborting `signal` kills the child; the caller decides what that means (see throwIfPaused).
+ */
+export function runCommand(command, args, { cwd, timeoutMs, signal } = {}) {
   return new Promise((resolve) => {
-    execFile(command, args, { cwd, timeout: timeoutMs ?? 0, maxBuffer: MAX_BUFFER, encoding: "utf8" }, (error, stdout, stderr) => {
+    execFile(command, args, { cwd, timeout: timeoutMs ?? 0, maxBuffer: MAX_BUFFER, encoding: "utf8", signal }, (error, stdout, stderr) => {
       if (!error) return resolve({ code: 0, stdout, stderr });
       const numeric = typeof error.code === "number";
       resolve({ code: numeric ? error.code : 1, stdout: stdout ?? "", stderr: `${stderr ?? ""}${numeric ? "" : `\n${error.message}`}` });
@@ -42,14 +47,20 @@ export function runCommand(command, args, { cwd, timeoutMs } = {}) {
 }
 
 /** Runs the `tirion` CLI with `args`; it gets a minute over its own timeout before it is killed. */
-export function runTirionCli(args, { cwd, timeoutSeconds } = {}) {
-  return runCommand("tirion", args, { cwd, timeoutMs: timeoutSeconds ? (timeoutSeconds + 60) * 1000 : 0 });
+export function runTirionCli(args, { cwd, timeoutSeconds, signal } = {}) {
+  return runCommand("tirion", args, { cwd, signal, timeoutMs: timeoutSeconds ? (timeoutSeconds + 60) * 1000 : 0 });
 }
 
-/** night-warden/<short issue key>: the key's letters, digits, - and _, at most 12 of them. */
+/**
+ * night-warden/<last 8 characters of the key>-<first 6 hex of SHA-1(full key)>, for example
+ * night-warden/qrjEDi5a-1f3c9b. SonarQube keys of one project share a long prefix, so the tail plus a
+ * hash of the whole key keeps every issue's branch different, short, readable and stable.
+ */
 export function branchName(issue) {
-  const short = String(issue.key).replaceAll(/[^\w-]/g, "").slice(0, 12) || "issue";
-  return `${BRANCH_PREFIX}${short}`;
+  const key = String(issue.key);
+  const tail = key.replaceAll(/[^\w-]/g, "").slice(-8) || "issue";
+  const hash = createHash("sha1").update(key).digest("hex").slice(0, 6);
+  return `${BRANCH_PREFIX}${tail}-${hash}`;
 }
 
 /** What Tirion is told to do for one issue. */
@@ -130,7 +141,8 @@ export function pickIssue(store, key) {
 
 /**
  * Works on the next issue (or `issueKey`) until it is ready for the gatekeeper, rejected or put
- * back in the queue. Resolves to `{ outcome, key, issue, reason?, waitMs? }`, where outcome is:
+ * back in the queue. When `signal` aborts while Tirion or the tests run, the child is killed and
+ * ShiftPaused is thrown with the issue left at its current step (never rejected). Resolves to `{ outcome, key, issue, reason?, waitMs? }`, where outcome is:
  *   idle          nothing to do
  *   ready         tests pass and there is a diff (status testing, step tests_passed)
  *   rejected      given up on the issue
@@ -139,7 +151,7 @@ export function pickIssue(store, key) {
  *   retry_later   Tirion lost its provider connection (exit 75); the issue is queued again
  *   rate_limited  Tirion hit a usage/rate limit; the issue is queued again; wait `waitMs` first
  */
-export async function fix({ config, store, logger, issueKey, runTirion = runTirionCli, run = runCommand, maxAttempts = MAX_ATTEMPTS } = {}) {
+export async function fix({ config, store, logger, issueKey, signal, runTirion = runTirionCli, run = runCommand, maxAttempts = MAX_ATTEMPTS } = {}) {
   if (!config || !store || !logger) throw new Error(`${FIXER.name} needs config, store and logger`);
   const log = logger.child ? logger.child(FIXER.name) : logger;
   const picked = pickIssue(store, issueKey);
@@ -189,7 +201,7 @@ export async function fix({ config, store, logger, issueKey, runTirion = runTiri
   let issue = picked;
   if (issue.status === "queued") {
     if (issue.attempts >= maxAttempts) return reject(issue, `gave up after ${issue.attempts} attempts${issue.reason ? `; last: ${issue.reason}` : ""}`);
-    issue = store.update(key, { status: "fixing", step: "branch", branch: branchName(issue), reason: null });
+    issue = store.update(key, { status: "fixing", step: "branch", branch: issue.branch ?? branchName(issue), reason: null });
     log.info("starting fix", { key, rule: issue.rule, file: issue.file, line: issue.line, branch: issue.branch, attempt: issue.attempts + 1 });
   } else {
     log.info("resuming fix", { key, status: issue.status, step: issue.step, branch: issue.branch });
@@ -216,7 +228,9 @@ export async function fix({ config, store, logger, issueKey, runTirion = runTiri
     }
     const args = tirionArgs({ repoDir, timeoutSeconds: config.tirionTimeoutSeconds, instructions: buildInstructions(issue) });
     log.info("running tirion", { key, attempt: issue.attempts, timeoutSeconds: config.tirionTimeoutSeconds });
-    const result = await runTirion(args, { cwd: repoDir, timeoutSeconds: config.tirionTimeoutSeconds });
+    const result = await runTirion(args, { cwd: repoDir, timeoutSeconds: config.tirionTimeoutSeconds, signal });
+    // SIGINT/SIGTERM killed Tirion: leave the issue at step "tirion" so the next start runs it again.
+    throwIfPaused(signal);
 
     if (isRateLimited(result)) {
       log.warn("RATE_LIMITED", { key, exitCode: result.code, waitMinutes: RATE_LIMIT_WAIT_MS / 60_000 });
@@ -255,7 +269,8 @@ export async function fix({ config, store, logger, issueKey, runTirion = runTiri
     const status = await mustGit("status", "--porcelain");
     if (status.stdout.trim() === "") return reject(issue, "empty diff: tirion changed nothing");
     log.info("running npm test", { key });
-    const tests = await run("npm", ["test"], { cwd: repoDir });
+    const tests = await run("npm", ["test"], { cwd: repoDir, signal });
+    throwIfPaused(signal);
     if (tests.code !== 0) return reject(issue, `tests failed (exit ${tests.code}): ${tail(`${tests.stdout}\n${tests.stderr}`)}`);
     issue = store.update(key, { step: "tests_passed" });
     log.info("tests passed; ready for the gatekeeper", { key, branch: issue.branch });

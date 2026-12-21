@@ -73,6 +73,7 @@ describe("loadConfig", () => {
       targetBaseBranch: "master",
       sonar: { projectKey: "team-graveyard_express", org: "team-graveyard", host: "https://sonarcloud.io" },
       omegaBackend: "claude-code",
+      nightEngine: "omega",
       maxFixesPerNight: 20,
       runHours: 7,
       tirionTimeoutSeconds: 900
@@ -136,6 +137,11 @@ describe("loadConfig", () => {
       'RUN_HOURS must be a positive number, got "-1"',
       'TIRION_TIMEOUT_SECONDS must be a positive integer, got "soon"'
     ]);
+  });
+
+  it("accepts NIGHT_ENGINE=classic and rejects an unknown engine", () => {
+    assert.equal(load({ ...VALID, NIGHT_ENGINE: "classic" }).nightEngine, "classic");
+    assert.deepEqual(problemsOf({ ...VALID, NIGHT_ENGINE: "turbo" }), ['NIGHT_ENGINE must be one of omega, classic, got "turbo"']);
   });
 
   it("rejects a host that is not a URL and zero limits", () => {

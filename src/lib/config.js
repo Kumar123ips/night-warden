@@ -9,12 +9,15 @@ import dotenv from "dotenv";
 export const DEFAULTS = Object.freeze({
   SONAR_HOST: "https://sonarcloud.io",
   OMEGA_BACKEND: "claude-code",
+  NIGHT_ENGINE: "omega",
   MAX_FIXES_PER_NIGHT: "20",
   RUN_HOURS: "7",
   TIRION_TIMEOUT_SECONDS: "900"
 });
 
 export const REQUIRED = Object.freeze(["TARGET_REPO_DIR", "TARGET_GITHUB_REPO", "TARGET_BASE_BRANCH", "SONAR_TOKEN", "SONAR_PROJECT_KEY", "SONAR_ORG"]);
+
+export const NIGHT_ENGINES = Object.freeze(["omega", "classic"]);
 
 const GITHUB_REPO = /^[\w.-]+\/[\w.-]+$/;
 
@@ -48,6 +51,10 @@ function checkUrl(name, value) {
   return valid ? null : `${name} must be an http(s) URL, got "${value}"`;
 }
 
+function checkEngine(value) {
+  return NIGHT_ENGINES.includes(value) ? null : `NIGHT_ENGINE must be one of ${NIGHT_ENGINES.join(", ")}, got "${value}"`;
+}
+
 function checkPositive(name, value, { integer }) {
   const number = Number(value);
   const valid = (integer ? Number.isInteger(number) : Number.isFinite(number)) && number > 0;
@@ -60,6 +67,7 @@ export function validateSettings(settings) {
   const invalid = [
     checkGithubRepo(settings.TARGET_GITHUB_REPO),
     checkUrl("SONAR_HOST", settings.SONAR_HOST),
+    checkEngine(settings.NIGHT_ENGINE),
     checkPositive("MAX_FIXES_PER_NIGHT", settings.MAX_FIXES_PER_NIGHT, { integer: true }),
     checkPositive("RUN_HOURS", settings.RUN_HOURS, { integer: false }),
     checkPositive("TIRION_TIMEOUT_SECONDS", settings.TIRION_TIMEOUT_SECONDS, { integer: true })
@@ -76,6 +84,7 @@ function buildConfig(settings, baseDir) {
     targetBaseBranch: settings.TARGET_BASE_BRANCH,
     sonar: Object.freeze(sonar),
     omegaBackend: settings.OMEGA_BACKEND,
+    nightEngine: settings.NIGHT_ENGINE,
     maxFixesPerNight: Number(settings.MAX_FIXES_PER_NIGHT),
     runHours: Number(settings.RUN_HOURS),
     tirionTimeoutSeconds: Number(settings.TIRION_TIMEOUT_SECONDS)

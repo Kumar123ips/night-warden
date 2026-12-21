@@ -17,7 +17,9 @@ import { guard } from "./agents/gatekeeper.js";
 import { scout } from "./agents/scout.js";
 import { loadConfig } from "./lib/config.js";
 import { createLogger } from "./lib/log.js";
-import { StateStore, writeJsonAtomic } from "./lib/state.js";
+import { ShiftPaused, abortableSleep } from "./lib/pause.js";
+import { createFixIssueEngine, resumeLine } from "./workflow/fix-issue.js";
+import { StateStore, UNFINISHED_STATUSES, writeJsonAtomic } from "./lib/state.js";
 
 export const MINUTE_MS = 60_000;
 export const HOUR_MS = 60 * MINUTE_MS;
@@ -27,31 +29,9 @@ export const EMPTY_QUEUE_WAIT_MS = 20 * MINUTE_MS;
 export const RATE_LIMIT_WAIT_MS = 30 * MINUTE_MS;
 export const RETRY_WAIT_MS = 5 * MINUTE_MS;
 export const MAX_CONSECUTIVE_ERRORS = 3;
-export const UNFINISHED_STATUSES = Object.freeze(["fixing", "testing", "pr_open", "gate_wait"]);
+export { UNFINISHED_STATUSES };
 
-/** Thrown by a sleep when SIGINT/SIGTERM arrives: the shift stops cleanly and exits 0. */
-export class ShiftPaused extends Error {
-  constructor() {
-    super("shift paused");
-    this.name = "ShiftPaused";
-  }
-}
-
-/** A sleep that ends early, by rejecting with ShiftPaused, when `signal` aborts. */
-export function abortableSleep(ms, signal) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(new ShiftPaused());
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new ShiftPaused());
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
+export { ShiftPaused, abortableSleep };
 
 /** Settings that are safe to log: everything but the SonarQube token. */
 export function describeSettings(config) {
@@ -62,6 +42,7 @@ export function describeSettings(config) {
     sonarProjectKey: config.sonar?.projectKey,
     sonarOrg: config.sonar?.org,
     omegaBackend: config.omegaBackend,
+    nightEngine: config.nightEngine,
     maxFixesPerNight: config.maxFixesPerNight,
     runHours: config.runHours,
     tirionTimeoutSeconds: config.tirionTimeoutSeconds
@@ -138,10 +119,15 @@ export async function nightShift({
     await sleep(ms);
     heartbeat("waiting for the quality gate");
   };
+  const engine = config.nightEngine === "omega" ? (agents.engine ?? createFixIssueEngine({ config, store, logger, signal, sleep: gateSleep })) : null;
 
   saveShift();
   log.info("SHIFT START", { runId, startedAt, continuingShift: Boolean(continuing), ...describeSettings(config) });
-  if (unfinished.length > 0) {
+  if (engine) {
+    for (const entry of await engine.unfinished()) {
+      log.warn(resumeLine(entry), { runId, key: entry.key, status: entry.status, resumeFromStep: entry.step, omegaCheckpoint: entry.checkpoint, nextNodes: entry.next, prNumber: entry.prNumber, branch: entry.branch });
+    }
+  } else if (unfinished.length > 0) {
     const named = unfinished.map((issue) => `${issue.key} (${issue.status}, step ${issue.step ?? "-"}${issue.prNumber ? `, PR #${issue.prNumber}` : ""})`);
     log.warn(`RESUMING after crash: ${named.join("; ")}`, {
       runId,
@@ -173,11 +159,34 @@ export async function nightShift({
       const stuck = unfinishedIssues(store)[0] ?? store.list({ status: "queued" })[0];
       if (stuck) {
         store.update(stuck.key, { status: "rejected", step: null, reason: `${stage} failed ${errors} times: ${error.message}` });
+        await engine?.abandon(stuck.key);
         log.warn("rejected after repeated failures", { runId, key: stuck.key });
       }
       errors = 0;
     }
     await wait(RETRY_WAIT_MS, "recovering from an error");
+  };
+
+  let stage = "fixer";
+  /** The classic engine: the Fixer, then the Gatekeeper, for the next issue. */
+  const runClassic = async () => {
+    if (!hasGateWork(store)) {
+      const fixed = await agents.fix({ config, store, logger, signal });
+      if (fixed.outcome !== "ready") return fixed;
+    }
+    stage = "gatekeeper";
+    const guarded = await agents.guard({ config, store, logger, sleep: gateSleep });
+    log.info("gatekeeper finished", { runId, key: guarded.key, outcome: guarded.outcome, prNumber: guarded.prNumber, ...summary() });
+    return guarded;
+  };
+  /** The Omega engine: the next issue (an unfinished one first) runs through the durable fix-issue workflow. */
+  const runWorkflow = async () => {
+    stage = "workflow";
+    const issue = unfinishedIssues(store)[0] ?? store.list({ status: "queued" })[0];
+    if (!issue) return { outcome: "idle", key: null };
+    const finishedRun = await engine.run(issue.key);
+    log.info("fix-issue workflow finished", { runId, key: finishedRun.key, outcome: finishedRun.outcome, prNumber: finishedRun.prNumber, ...summary() });
+    return finishedRun;
   };
 
   const finished = () => mergedTonight() >= config.maxFixesPerNight || nowMs() >= deadline;
@@ -187,43 +196,26 @@ export async function nightShift({
       if (signal?.aborted) throw new ShiftPaused();
       if (scoutNow || nowMs() - lastScout >= SCOUT_EVERY_MS) await runScout();
 
-      let proceed = hasGateWork(store);
-      if (!proceed) {
-        let result;
-        try {
-          result = await agents.fix({ config, store, logger });
-          errors = 0;
-        } catch (error) {
-          await handleError(error, "fixer");
-          continue;
-        }
-        if (result.outcome === "idle") {
-          log.info("queue is empty; sleeping 20 minutes, then Scout looks again", { runId, ...summary() });
-          await wait(EMPTY_QUEUE_WAIT_MS, "queue empty");
-          scoutNow = true;
-          continue;
-        }
-        if (result.outcome === "rate_limited") {
-          const waitMs = result.waitMs ?? RATE_LIMIT_WAIT_MS;
-          log.warn("Fixer hit a rate limit; sleeping 30 minutes", { runId, key: result.key, waitMinutes: waitMs / MINUTE_MS });
-          await wait(waitMs, "rate limited");
-          continue;
-        }
-        if (result.outcome === "retry_later") {
-          log.warn("Fixer lost its provider connection; sleeping 5 minutes", { runId, key: result.key });
-          await wait(RETRY_WAIT_MS, "provider connection lost");
-          continue;
-        }
-        proceed = result.outcome === "ready";
-      }
-      if (!proceed) continue;
-
+      stage = "fixer";
+      let result;
       try {
-        const result = await agents.guard({ config, store, logger, sleep: gateSleep });
+        result = await (engine ? runWorkflow() : runClassic());
         errors = 0;
-        log.info("gatekeeper finished", { runId, key: result.key, outcome: result.outcome, prNumber: result.prNumber, ...summary() });
       } catch (error) {
-        await handleError(error, "gatekeeper");
+        await handleError(error, stage);
+        continue;
+      }
+      if (result.outcome === "idle") {
+        log.info("queue is empty; sleeping 20 minutes, then Scout looks again", { runId, ...summary() });
+        await wait(EMPTY_QUEUE_WAIT_MS, "queue empty");
+        scoutNow = true;
+      } else if (result.outcome === "rate_limited") {
+        const waitMs = result.waitMs ?? RATE_LIMIT_WAIT_MS;
+        log.warn("Fixer hit a rate limit; sleeping 30 minutes", { runId, key: result.key, waitMinutes: waitMs / MINUTE_MS });
+        await wait(waitMs, "rate limited");
+      } else if (result.outcome === "retry_later") {
+        log.warn("Fixer lost its provider connection; sleeping 5 minutes", { runId, key: result.key });
+        await wait(RETRY_WAIT_MS, "provider connection lost");
       }
     }
   } catch (error) {
@@ -246,6 +238,8 @@ export async function nightShift({
 /** Builds the real config, store and logger, wires SIGINT/SIGTERM to a clean pause and runs the shift. */
 export async function main() {
   const config = loadConfig();
+  // The Omega checkpoint file is plain JSON like progress.json (readable, no key file in ~/.omega); a set value wins.
+  process.env.OMEGA_STORE_ENCRYPTION ??= "off";
   const logger = createLogger({ agent: "night-shift", secrets: [config.sonar.token] });
   const controller = new AbortController();
   const stop = () => controller.abort();

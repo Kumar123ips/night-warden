@@ -149,7 +149,8 @@ export function templateHeadline(n) {
   return `Night shift of ${n.shiftLength}: ${n.merged} merged, ${n.rejected} rejected, ${n.skipped} skipped out of ${n.issuesSeen} issues seen.`;
 }
 
-function backendOptions(backend, providers) {
+/** The runAgent model and providers for the configured Omega backend (or the given fake providers). */
+export function backendOptions(backend, providers) {
   if (providers) return { model: providers[0].id, providers };
   return backend === "claude-code" ? { model: "claude-code", providers: [claudeCodeProvider()] } : { model: backend };
 }
