@@ -3,6 +3,8 @@
 
 # night-warden
 
+**Demo video (2:49):** https://youtu.be/FtD2eYdj1Yg
+
 Overnight AI agents (Omega + Tirion + SonarQube) for the WeMakeDevs Night Shift hackathon.
 
 A team of agents built on Future AGI's Omega framework (`@future-agi/omega-core`, `-sdk`, `-memory`)
