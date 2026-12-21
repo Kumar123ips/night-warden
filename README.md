@@ -5,6 +5,18 @@
 
 **Demo video (2:49):** https://youtu.be/FtD2eYdj1Yg
 
+## At a glance
+
+| What | Evidence |
+| --- | --- |
+| Real overnight run | **6h 06m unattended** on a fork of expressjs/express, 20 to 21 Dec 2026: [log](runs/night-2026-12-20.log), [Morning Report](runs/morning-report-2026-12-20.md) |
+| SonarQube issues fixed where you can see them | **25 PRs merged in that night, each only after the SonarQube Cloud PR gate passed** (every PR carries Tirion's summary, the test result and the SonarCloud check): [merged PRs](https://github.com/Kumar123ips/express/pulls?q=is%3Apr+is%3Amerged) (27 listed: 25 from the night + 2 from the rehearsal before it) |
+| Built with Tirion | 11 prompt files in [`prompts/`](prompts/), every Tirion build log in [`prompts/logs/`](prompts/logs/); Tirion building the Omega engine is shown live in the [video](https://youtu.be/FtD2eYdj1Yg) at 0:52 |
+| Runs on Omega | each issue is a durable Omega workflow (`src/workflow/fix-issue.js`) checkpointed to `state/omega-runs.json` |
+| Pull-the-plug test | `kill -9`, restart, `RESUMING after crash ... (omega checkpoint reviewer)`, no second Tirion run, no duplicate PR: [logs and notes](runs/pull-the-plug-2026-12-21/), live in the [video](https://youtu.be/FtD2eYdj1Yg) at 1:55 |
+| Quality gate on main | Passed, 92.5% coverage, 0 bugs, 0 vulnerabilities: [SonarQube Cloud](https://sonarcloud.io/project/overview?id=Kumar123ips_night-warden) |
+| Honest about what went wrong | night one had 7 fixes that only added `NOSONAR`; we caught it in the Morning Report and Tirion added a guard ([prompt 08](prompts/08-honest-fixes.md)) |
+
 Overnight AI agents (Omega + Tirion + SonarQube) for the WeMakeDevs Night Shift hackathon.
 
 A team of agents built on Future AGI's Omega framework (`@future-agi/omega-core`, `-sdk`, `-memory`)
