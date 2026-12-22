@@ -3,7 +3,7 @@
 
 # night-warden
 
-**Demo video (2:49):** https://youtu.be/FtD2eYdj1Yg
+**Demo video (2:53):** https://youtu.be/py3ZwqGJtDg
 
 ## At a glance
 
