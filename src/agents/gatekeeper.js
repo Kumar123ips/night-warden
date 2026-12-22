@@ -86,6 +86,15 @@ export function describeConditions(conditions) {
   return failing.map((c) => `${c.metricKey}: actual ${c.actualValue ?? "?"} ${c.comparator ?? ""} threshold ${c.errorThreshold ?? "?"}`.replace(/\s+/g, " ").trim()).join("; ");
 }
 
+export const MERGE_RETRY_DELAYS_MS = Object.freeze([15_000, 60_000, 180_000]);
+
+const TRANSIENT_MERGE_ERROR = /i\/o timeout|connection refused|connection reset|tls handshake timeout|no such host|could not resolve host|unexpected eof|\b50[234]\b/i;
+
+/** True when a failed `gh pr merge` looks like short network trouble rather than a refusal. */
+export function isTransientFailure(output) {
+  return TRANSIENT_MERGE_ERROR.test(String(output ?? ""));
+}
+
 const RESUMABLE_STATUSES = ["pr_open", "gate_wait"];
 
 /** What the steps below share: the repo, git/gh runners, a logger and the issue's key. */
@@ -232,16 +241,24 @@ export async function closeOnGateError({ config, store, logger, issueKey, condit
  * merged; a failing merge leaves the PR open and rejects the issue. Resolves to `{ merged, reason? }`.
  * Run again after a crash, it notices a PR that was already merged and does not merge twice.
  */
-export async function mergePullRequest({ config, store, logger, issueKey, run = runCommand } = {}) {
+export async function mergePullRequest({ config, store, logger, issueKey, run = runCommand, sleep = defaultSleep } = {}) {
   const ctx = context({ config, store, logger, key: issueKey, run });
   const { key, log } = ctx;
   const prNumber = store.get(key)?.prNumber;
-  const merged = await ctx.gh("pr", "merge", String(prNumber), "--repo", ctx.repo, "--squash", "--delete-branch");
-  if (merged.code !== 0 && !(await alreadyMerged(ctx, prNumber))) {
-    const reason = `gh pr merge failed (exit ${merged.code}): ${tail(merged.stderr || merged.stdout)}`;
-    log.warn("NEEDS_HUMAN: merge failed; PR left open", { key, prNumber, reason });
-    ctx.reject(reason, prNumber);
-    return { merged: false, reason };
+  for (let attempt = 0; ; attempt += 1) {
+    const merged = await ctx.gh("pr", "merge", String(prNumber), "--repo", ctx.repo, "--squash", "--delete-branch");
+    if (merged.code === 0) break;
+    // A timed-out merge may still have gone through: ask GitHub before retrying or giving up.
+    if (await alreadyMerged(ctx, prNumber)) break;
+    const output = merged.stderr || merged.stdout;
+    if (attempt >= MERGE_RETRY_DELAYS_MS.length || !isTransientFailure(output)) {
+      const reason = `gh pr merge failed (exit ${merged.code}): ${tail(output)}`;
+      log.warn("NEEDS_HUMAN: merge failed; PR left open", { key, prNumber, reason });
+      ctx.reject(reason, prNumber);
+      return { merged: false, reason };
+    }
+    log.warn("merge failed with a transient error; retrying", { key, prNumber, attempt: attempt + 1, reason: tail(output), waitMs: MERGE_RETRY_DELAYS_MS[attempt] });
+    await sleep(MERGE_RETRY_DELAYS_MS[attempt]); // an aborted sleep rejects (ShiftPaused): the issue stays resumable
   }
   store.update(key, { status: "merged", reason: null });
   log.info("merged", { key, prNumber });
@@ -281,6 +298,6 @@ export async function guard({ config, store, logger, issueKey, run = runCommand,
     const reason = await closeOnGateError({ ...common, conditions: gate.conditions });
     return done("rejected", { prNumber, reason });
   }
-  const merge = await mergePullRequest(common);
+  const merge = await mergePullRequest({ ...common, sleep });
   return merge.merged ? done("merged", { prNumber }) : done("rejected", { prNumber, reason: merge.reason });
 }

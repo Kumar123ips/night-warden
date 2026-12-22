@@ -29,7 +29,7 @@ safe fix at a time.
 | --- | --- |
 | **Scout** | Fetches open SonarQube issues, keeps the small and safe ones (by rule and severity), ranks them and queues them. Omega writes a one-sentence safety note per issue; if the model fails, rule-based notes are used. |
 | **Fixer** | Takes one queued issue, makes a branch, hands the change to **Tirion**, then runs the target repo's tests. Empty diffs and failing tests are rejected. |
-| **Gatekeeper** | Commits, pushes and opens the PR, waits for the SonarQube quality gate on the PR, and merges only if the gate passes. |
+| **Gatekeeper** | Commits, pushes and opens the PR, waits for the SonarQube quality gate on the PR, and merges only if the gate passes (a merge that fails on short network trouble is retried three times, after 15 s, 60 s and 180 s, checking first that GitHub has not already merged the PR). |
 | **Reviewer** | Omega engine only: an Omega agent that writes a short review of the change and posts it on the PR. It cannot merge or block; the quality gate alone decides. |
 | **Reporter** | Writes the morning report (Markdown and HTML) from the state and the night's log. Omega writes the one-line headline. |
 

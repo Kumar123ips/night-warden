@@ -39,7 +39,7 @@ import { ShiftPaused, abortableSleep } from "../lib/pause.js";
 import { FINAL_STATUSES, UNFINISHED_STATUSES } from "../lib/state.js";
 
 export const WORKFLOW_ID = "fix-issue";
-export const REVIEW_TIMEOUT_MS = 60_000;
+export const REVIEW_TIMEOUT_MS = 150_000;
 export const NODES = Object.freeze({
   fixer: "fixer",
   decide: "decide-tests",
@@ -152,7 +152,7 @@ export function createNodes({ config, store, logger, signal, run = runCommand, r
         const reason = await closeOnGateError({ ...shared, issueKey: key, conditions: gate.conditions, run });
         return { key, status: "rejected", reason, prNumber };
       }
-      const merged = await mergePullRequest({ ...shared, issueKey: key, run });
+      const merged = await mergePullRequest({ ...shared, issueKey: key, run, sleep });
       return { key, status: merged.merged ? "merged" : "rejected", reason: merged.reason ?? null, prNumber };
     },
 

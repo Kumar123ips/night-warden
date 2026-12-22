@@ -134,6 +134,83 @@ describe("gatekeeper", () => {
     assert.ok(!cmd.has("gh", "pr", "create"));
   });
 
+  describe("merge retries", () => {
+    const TIMEOUT = "Post https://api.github.com/graphql: dial tcp 140.82.1.6:443: i/o timeout";
+    // merge answers come from `merges` in order (the last repeats); `view` is the PR state.
+    function mergeRun(merges, view = "OPEN") {
+      const base = fakeRun();
+      const run = async (command, args) => {
+        if (command === "gh" && args[1] === "merge") {
+          base.calls.push([command, ...args]);
+          const n = base.calls.filter((c) => c[1] === "pr" && c[2] === "merge").length;
+          return merges[Math.min(n - 1, merges.length - 1)];
+        }
+        if (command === "gh" && args[1] === "view") {
+          base.calls.push([command, ...args]);
+          return ok(JSON.stringify({ state: view }));
+        }
+        return base.run(command, args);
+      };
+      const count = (sub) => base.calls.filter((c) => c[0] === "gh" && c[1] === "pr" && c[2] === sub).length;
+      return { run, count, calls: base.calls };
+    }
+    const fail = (stderr) => ({ code: 1, stdout: "", stderr });
+    const go = (cmd, s) => {
+      const env = setup();
+      return guard({ config: env.config, store: env.store, logger: env.logger, run: cmd.run, fetch: fakeFetch({ status: "OK" }).fetch, sleep: s.sleep }).then((result) => ({ result, ...env }));
+    };
+
+    it("retries a transient failure and then merges", async () => {
+      const cmd = mergeRun([fail(TIMEOUT), ok()]);
+      const s = sleeps();
+      const { result, readLog } = await go(cmd, s);
+      assert.equal(result.outcome, "merged");
+      assert.equal(cmd.count("merge"), 2);
+      assert.deepEqual(s.list, [15000]);
+      assert.match(readLog(), /retrying/);
+    });
+
+    it("counts a timed-out merge as merged when GitHub says MERGED", async () => {
+      const cmd = mergeRun([fail(TIMEOUT)], "MERGED");
+      const s = sleeps();
+      const { result, store } = await go(cmd, s);
+      assert.equal(result.outcome, "merged");
+      assert.equal(store.get(ISSUE.key).status, "merged");
+      assert.equal(cmd.count("merge"), 1);
+      assert.deepEqual(s.list, []);
+    });
+
+    it("gives up after three retries with NEEDS_HUMAN and the PR open", async () => {
+      const cmd = mergeRun([fail(TIMEOUT)]);
+      const s = sleeps();
+      const { result, store, readLog } = await go(cmd, s);
+      assert.equal(result.outcome, "rejected");
+      assert.equal(cmd.count("merge"), 4);
+      assert.deepEqual(s.list.slice(-3), [15000, 60000, 180000]);
+      assert.equal(store.get(ISSUE.key).status, "rejected");
+      assert.equal(cmd.count("close"), 0);
+      assert.match(readLog(), /NEEDS_HUMAN/);
+    });
+
+    it("does not retry a real refusal", async () => {
+      const cmd = mergeRun([fail("Pull request is not mergeable: the merge commit cannot be cleanly created")]);
+      const s = sleeps();
+      const { result } = await go(cmd, s);
+      assert.equal(result.outcome, "rejected");
+      assert.equal(cmd.count("merge"), 1);
+      assert.deepEqual(s.list, []);
+    });
+
+    it("stops waiting when the sleep is aborted, leaving the issue resumable", async () => {
+      const cmd = mergeRun([fail(TIMEOUT)]);
+      const env = setup();
+      const sleep = async () => { throw new Error("paused"); };
+      await assert.rejects(guard({ config: env.config, store: env.store, logger: env.logger, run: cmd.run, fetch: fakeFetch({ status: "OK" }).fetch, sleep }), /paused/);
+      assert.equal(env.store.get(ISSUE.key).status, "gate_wait");
+      assert.equal(cmd.count("merge"), 1);
+    });
+  });
+
   it("refuses to run against the upstream repo", async () => {
     const { store, logger, config } = setup({ repo: "expressjs/express" });
     const cmd = fakeRun();
