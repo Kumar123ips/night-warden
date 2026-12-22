@@ -17,3 +17,4 @@ Also here: [pull-the-plug tests](pull-the-plug-2026-12-21/) (21 Dec, `kill -9` d
 - Tirion made no change for two issues (empty diff), so no PR was opened.
 - 81 PRs carry a review written by the Omega reviewer agent.
 - 103 of the 109 issues were the same small rule (`javascript:S7773`, prefer `Number.parseInt` and friends), so the count says more about steady unattended work than about hard bugs.
+- **The Morning Report was re-laid out after the night.** On 23 Dec Tirion rewrote the report so the problems come first ([prompt 13](../prompts/13-readable-report.md)), and we rebuilt this night's report with `npm run report` from the same log and state. The numbers and the headline did not change. The version the agents wrote at 21:04 UTC is in the [git history](https://github.com/Kumar123ips/night-warden/blob/e3d6c7f/runs/morning-report-2026-12-22.md).
