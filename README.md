@@ -145,6 +145,10 @@ Suppression comments (`NOSONAR`, `eslint-disable`, `noinspection`, `@ts-ignore`,
 - **SonarQube Cloud**: finds the issues and gates every merge.
 - **Claude Code**: wrote the prompts in `prompts/`, the setup and demo scripts, the evidence table and run notes, and edited the demo video; it reviewed Tirion's changes before each commit. It did not write the agents' code. Tirion and the Omega agents both used Claude models through a Claude plan.
 
+## Team
+
+Team Graveyard: Aishwarya Kadam (team lead), Abhishek Kumar and Asma Khan.
+
 ## License
 
 MIT © 2026 Team Graveyard
