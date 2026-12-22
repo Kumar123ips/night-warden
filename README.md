@@ -20,9 +20,9 @@
 
 Overnight AI agents (Omega + Tirion + SonarQube) for the WeMakeDevs Night Shift hackathon.
 
-A team of agents built on Future AGI's Omega framework (`@future-agi/omega-core`, `-sdk`, `-memory`)
-works through the night on our fork of expressjs/express and fixes SonarQube issues one small,
-safe fix at a time.
+A team of agents built on Future AGI's Omega framework (`@future-agi/omega-core` and `-sdk`) works
+through the night on a real repository and fixes its SonarQube issues one small, safe fix at a time.
+So far it has worked on our forks of validatorjs/validator.js, expressjs/express and expressjs/morgan.
 
 ## What the agents do
 
@@ -93,9 +93,13 @@ the unfinished issue at its step and never redoes a finished one.
    `TARGET_BASE_BRANCH`) and SonarQube settings (`SONAR_TOKEN`, `SONAR_PROJECT_KEY`, `SONAR_ORG`).
    `.env` is git-ignored; the token is never written to logs.
 3. `gh auth login`: the Gatekeeper uses the GitHub CLI to open and merge PRs.
-4. Install and sign in to `tirion`: the coding agent the Fixer calls.
+4. Install and sign in to `tirion`: the coding agent the Fixer calls. We ran everything on Linux (Ubuntu in WSL2).
 5. `omega login --reuse`: reuses the signed-in CLI session for the agents' model calls
    (`OMEGA_BACKEND` defaults to `claude-code`, so no API key is needed).
+6. The target repo must be one you own, such as a fork. Import it into SonarQube Cloud with Automatic Analysis on, **and**
+   give the SonarQube Cloud GitHub App access to it (GitHub: Settings, Applications, SonarQubeCloud, Configure).
+   Without that access the import still works, but pull requests are never analysed: every gate poll answers
+   HTTP 404 until the agents give up and leave the PR for a human. One 404 right after a PR opens is normal.
 
 ```bash
 npm test               # unit tests (node:test)
@@ -139,7 +143,7 @@ Suppression comments (`NOSONAR`, `eslint-disable`, `noinspection`, `@ts-ignore`,
 - **Tirion**: the main builder. The project was built with it from the prompts in `prompts/`, and it makes every code fix at night.
 - **Omega** (Future AGI): the agent framework for Scout, Fixer, Gatekeeper and Reporter.
 - **SonarQube Cloud**: finds the issues and gates every merge.
-- **Claude Code**: used only to write these prompts and the setup scripts.
+- **Claude Code**: wrote the prompts in `prompts/`, the setup and demo scripts, the evidence table and run notes, and edited the demo video; it reviewed Tirion's changes before each commit. It did not write the agents' code. Tirion and the Omega agents both used Claude models through a Claude plan.
 
 ## License
 
